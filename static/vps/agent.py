@@ -1316,6 +1316,7 @@ def report_status(current_nodes, argo_urls, force_http=False, allow_http=True):
     status = get_system_status(global_interval)
     status["ip"] = VPS_IP
     status["argo_urls"] = argo_urls
+    status["core_version"] = get_installed_core_version() or get_running_core_version() or ""
     
     deltas = []
     pending_bytes = dict(last_reported_bytes)

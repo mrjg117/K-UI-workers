@@ -423,7 +423,7 @@
                         <div class="p-6 md:p-8 relative">
                             <div class="flex justify-between items-start mb-4">
                                 <div>
-                                    <h3 class="font-black text-2xl text-slate-800 flex items-center gap-2 mb-1">{{ vps.name }}<span :class="vps.realtime_state === 'stale' ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]' : (isOnline(vps.last_report, vps.realtime_state) ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.8)]')" class="w-3 h-3 rounded-full inline-block"></span></h3>
+                                    <h3 class="font-black text-2xl text-slate-800 flex items-center gap-2 mb-1">{{ vps.name }}<span v-if="vps.core_version" class="text-[10px] font-bold bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full" :title="`sing-box 内核版本`">sb {{ vps.core_version }}</span><span :class="vps.realtime_state === 'stale' ? 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]' : (isOnline(vps.last_report, vps.realtime_state) ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.8)]')" class="w-3 h-3 rounded-full inline-block"></span></h3>
                                     <p class="text-sm font-mono text-slate-400 font-medium">{{ vps.ip }}</p>
                                 </div>
                                 <button @click="deleteVps(vps.ip)" class="text-slate-300 hover:text-rose-500 font-bold transition-all">彻底移除</button>
@@ -871,6 +871,24 @@
                     </div>
 
                     <div class="bg-white/60 backdrop-blur-xl p-8 rounded-[2.5rem] border border-white shadow-xl shadow-slate-200/40">
+                        <h3 class="text-xl font-black text-slate-800 mb-2 flex items-center gap-2">🧬 sing-box 内核版本管理</h3>
+                        <p class="text-xs text-slate-500 mb-5 font-medium">锁定后全部节点自动升级到该版本；未锁定时节点自动跟随最新稳定版。升级前自动做配置兼容检查 + 冒烟测试，失败自动回滚旧内核。</p>
+                        <div class="flex flex-wrap items-end gap-3">
+                            <div class="min-w-[220px]">
+                                <label class="block text-xs font-bold text-slate-500 mb-1">目标版本</label>
+                                <select v-model="coreSelected" class="w-full bg-white/50 border p-3 rounded-xl text-sm font-medium text-slate-700">
+                                    <option v-for="v in coreVersionList" :key="v" :value="v">v{{ v }}</option>
+                                </select>
+                            </div>
+                            <button @click="lockCoreVersion" :disabled="coreLoading || !coreSelected" class="bg-indigo-600 text-white px-6 py-3 rounded-2xl font-bold hover:bg-indigo-700 transition-all shadow-md disabled:opacity-50">锁定此版本</button>
+                            <button @click="unlockCoreVersion" :disabled="coreLoading" class="bg-emerald-50 text-emerald-700 border border-emerald-100 px-6 py-3 rounded-2xl font-bold hover:bg-emerald-100 transition-all shadow-sm disabled:opacity-50">解除锁定 (跟随最新)</button>
+                            <span class="text-xs font-bold pb-3" :class="corePinned ? 'text-amber-600' : 'text-emerald-600'">{{ coreStatusText }}</span>
+                        </div>
+                        <p v-if="coreError" class="mt-3 text-xs font-bold text-rose-600">{{ coreError }}</p>
+                        <p class="mt-4 text-[10px] font-medium text-slate-400">各节点当前内核版本在【服务器与节点】卡片查看。升级动作也可在 VPS 手动执行：<code>~/.kui/bin/kui-mgmt.sh update core</code>。版本列表来自 GitHub Releases（缓存 10 分钟）。</p>
+                    </div>
+
+                    <div class="bg-white/60 backdrop-blur-xl p-8 rounded-[2.5rem] border border-white shadow-xl shadow-slate-200/40">
                         <h3 class="text-xl font-black text-slate-800 mb-2 flex items-center gap-2">⚡ Realtime 状态频率策略</h3>
                         <p class="text-xs text-slate-500 mb-5 font-medium">全局影响所有 VPS 的 Core 与 Proxy Agent。节点配置、出口切换、应用结果、上线和掉线仍会立即推送。</p>
                         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1083,6 +1101,11 @@
                 const pingNodes = reactive({ ct: [], cu: [], cm: [] });
 
                 const probeSys = reactive({ theme: 'theme1', is_public: 'true', site_title: 'Server Monitor Pro', custom_bg: '', custom_css: '', custom_head: '', custom_script: '', report_interval: '5', realtime_admin_interval: '5', realtime_public_interval: '10', realtime_idle_interval: '30', visits_total: '0', visits_today: '0', ping_node_ct: 'default', ping_node_cu: 'default', ping_node_cm: 'default', enable_popup: 'false', popup_content: '', tg_notify: 'false', tg_bot_token: '', tg_chat_id: '' });
+                const coreVersionList = ref([]); const coreSelected = ref(''); const corePinned = ref(null); const coreLoading = ref(false); const coreError = ref('');
+                const coreStatusText = computed(() => corePinned.value ? `当前已锁定 v${corePinned.value}` : '当前跟随最新稳定版');
+                const loadCoreInfo = async () => { coreError.value = ''; try { const rel = await fetchApi('/api/core_release'); corePinned.value = (rel && rel.version && rel.updated_at) ? rel.version : null; } catch (e) {} try { const data = await fetchApi('/api/core_versions'); coreVersionList.value = data.versions || []; if (!coreSelected.value) coreSelected.value = data.versions?.[0] || ''; } catch (e) { coreError.value = '版本列表拉取失败: ' + (e.message || e); } };
+                const lockCoreVersion = async () => { if (!coreSelected.value) return; coreLoading.value = true; try { await fetchApi('/api/core_release', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: coreSelected.value }) }); corePinned.value = coreSelected.value; alert('✅ 已锁定内核 v' + coreSelected.value + '，各节点将在下一轮巡检自动升级'); } catch (e) { alert('锁定失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
+                const unlockCoreVersion = async () => { coreLoading.value = true; try { await fetchApi('/api/core_release', { method: 'DELETE' }); corePinned.value = null; alert('✅ 已解除锁定，各节点将自动跟随最新稳定版'); } catch (e) { alert('操作失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
                 const FALLBACK_DATA_INTERVAL = 15000;
                 const FALLBACK_PROBE_INTERVAL = 30000;
                 const FALLBACK_UI_PING_INTERVAL = 60000;
@@ -1100,7 +1123,7 @@
                 
                 const showWelcomePopup = ref(false);
 
-                watch(activeTab, (val) => { localStorage.setItem('monitor_preferred_tab', val); if (val === 'proxy' && isLoggedIn.value) { loadProxyPool(); setTimeout(pcInitProxy, 0); } else { pcStopProxy(); } if (val === 'thirdparty') loadThirdPartySubscriptions(); if (val === 'settings' && isLoggedIn.value && role.value === 'admin') loadAdminProbeServers(); if (val === 'probe') { updateCustomStyles(); updateCustomScript(probeSys.custom_script); } else { document.body.className = ''; document.getElementById('kui-custom-styles')?.remove(); document.getElementById('kui-custom-head')?.remove(); updateCustomScript(''); } });
+                watch(activeTab, (val) => { localStorage.setItem('monitor_preferred_tab', val); if (val === 'proxy' && isLoggedIn.value) { loadProxyPool(); setTimeout(pcInitProxy, 0); } else { pcStopProxy(); } if (val === 'thirdparty') loadThirdPartySubscriptions(); if (val === 'settings' && isLoggedIn.value && role.value === 'admin') { loadAdminProbeServers(); loadCoreInfo(); } if (val === 'probe') { updateCustomStyles(); updateCustomScript(probeSys.custom_script); } else { document.body.className = ''; document.getElementById('kui-custom-styles')?.remove(); document.getElementById('kui-custom-head')?.remove(); updateCustomScript(''); } });
                 watch(probeView, (val) => localStorage.setItem('monitor_preferred_view', val));
 
                 const hasCustomCssFlag = computed(() => {
@@ -1824,6 +1847,7 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
                     globalOnline, globalTraffic, globalSpeedIn, globalSpeedOut, deployOsMap, saveOsMap, siteTitle, siteTitleInput, saveSiteTitle, userNewPassword, updateUserPassword, resetMySubLink, generateUUIDForNewUser, batchStartPort, batchUser, deployAllProtocols,
                     probeSys, publicProbeServers, filteredProbeServers, probeView, probeDetailId, probeDetail, setProbeView, openProbeDetail, probeGlobalOnline, probeGlobalOffline, probeGlobalSpeedIn, probeGlobalSpeedOut, probeGlobalNetRx, probeGlobalNetTx, filteredProbeGroups, probeCountryStats, currentFilter,
                     saveProbeSettings, saveSubscriptionProtection, adminProbeServers, probeEditModalOpen, editingProbeNode, openProbeEditModal, saveProbeEdit, deleteProbeNode, currentDomain,
+                    coreVersionList, coreSelected, corePinned, coreLoading, coreError, coreStatusText, loadCoreInfo, lockCoreVersion, unlockCoreVersion,
                     thirdPartySubscriptions, newThirdParty, loadingThirdParty, loadThirdPartySubscriptions, addThirdPartySubscription, toggleThirdPartySubscription, deleteThirdPartySubscription,
                     qrModalOpen, qrCodeImage, showQrCode, 
                     showWelcomePopup, closePopup,
