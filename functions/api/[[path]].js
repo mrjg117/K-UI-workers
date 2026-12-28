@@ -50,9 +50,9 @@ async function resolveCoreRelease(db) {
     return DEFAULT_CORE_RELEASE;
 }
 
-// 可选版本列表（参考 3x-ui getXrayVersion）：带 TTL 缓存；请求失败时回退旧缓存，避免 UI 空白。
-// 主通道用 releases.atom（无配额限制，GitHub 匿名 API 会对 Cloudflare 出口 IP 403 限流）；
-// 后备走 REST API（支持可选 GITHUB_TOKEN Secret 提升配额），只保留稳定版（排除 prerelease/draft）
+// 可选版本列表（参考 3x-ui getXrayVersion）：直接读 GitHub releases.atom 订阅源，
+// 无配额限制（REST API 匿名配额会被 Cloudflare 出口 IP 打满返回 403）；
+// 只保留纯 semver 稳定版（排除 1.14.0-alpha1/-rc2 等预发布），失败时回退旧缓存
 const CORE_VERSIONS_CACHE_TTL = 10 * 60 * 1000;
 const coreVersionsCache = { versions: null, fetchedAt: 0 };
 
@@ -61,7 +61,6 @@ function normalizeSingboxVersions(tags) {
     const versions = [];
     for (const raw of tags) {
         const version = String(raw).replace(/^v/, '');
-        // 只收纯 semver 稳定版（1.13.14），排除 1.14.0-alpha1/-rc2 等预发布
         if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) || seen.has(version)) continue;
         seen.add(version);
         versions.push(version);
@@ -69,39 +68,22 @@ function normalizeSingboxVersions(tags) {
     return versions;
 }
 
-async function fetchSingboxVersionsFromAtom() {
-    const resp = await fetch('https://github.com/SagerNet/sing-box/releases.atom', { headers: { 'User-Agent': 'KUI-Worker' } });
-    if (!resp.ok) throw new Error(`releases.atom HTTP ${resp.status}`);
-    const xml = await resp.text();
-    const tags = [...xml.matchAll(/<id>[^<]*\/([^/<]+)<\/id>/g)].map(match => match[1]);
-    const versions = normalizeSingboxVersions(tags);
-    if (!versions.length) throw new Error('no releases parsed from atom');
-    return versions;
-}
-
-async function fetchSingboxVersionsFromApi(env) {
-    const headers = { 'User-Agent': 'KUI-Worker', 'Accept': 'application/vnd.github+json' };
-    if (env?.GITHUB_TOKEN) headers['Authorization'] = `Bearer ${env.GITHUB_TOKEN}`;
-    const resp = await fetch('https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30', { headers });
-    if (!resp.ok) throw new Error(`GitHub API HTTP ${resp.status}`);
-    const releases = await resp.json();
-    const versions = normalizeSingboxVersions(releases.filter(release => !release.prerelease && !release.draft).map(release => release.tag_name));
-    if (!versions.length) throw new Error('no releases parsed from api');
-    return versions;
-}
-
-async function fetchSingboxVersions(env) {
+async function fetchSingboxVersions() {
     if (coreVersionsCache.versions && Date.now() - coreVersionsCache.fetchedAt <= CORE_VERSIONS_CACHE_TTL) return { versions: coreVersionsCache.versions, stale: false };
-    let versions = null;
-    try { versions = await fetchSingboxVersionsFromApi(env); } catch (error) {}
-    if (!versions) { try { versions = await fetchSingboxVersionsFromAtom(); } catch (error) {} }
-    if (!versions) {
+    try {
+        const resp = await fetch('https://github.com/SagerNet/sing-box/releases.atom', { headers: { 'User-Agent': 'KUI-Worker' } });
+        if (!resp.ok) throw new Error(`releases.atom HTTP ${resp.status}`);
+        const xml = await resp.text();
+        const tags = [...xml.matchAll(/<id>[^<]*\/([^/<]+)<\/id>/g)].map(match => match[1]);
+        const versions = normalizeSingboxVersions(tags);
+        if (!versions.length) throw new Error('no releases parsed from atom');
+        coreVersionsCache.versions = versions;
+        coreVersionsCache.fetchedAt = Date.now();
+        return { versions, stale: false };
+    } catch (error) {
         if (coreVersionsCache.versions) return { versions: coreVersionsCache.versions, stale: true };
-        throw new Error('GitHub releases unavailable via atom and API (rate limited)');
+        throw error;
     }
-    coreVersionsCache.versions = versions;
-    coreVersionsCache.fetchedAt = Date.now();
-    return { versions, stale: false };
 }
 
 async function protectedSubscriptionResponse(request) {
@@ -1126,7 +1108,7 @@ export async function onRequest(context) {
             const pinnedRelease = await resolveCoreRelease(db);
             const pinned = pinnedRelease !== DEFAULT_CORE_RELEASE ? pinnedRelease : null;
             let latest = null;
-            try { latest = (await fetchSingboxVersions(env)).versions[0] || null; } catch (e) {}
+            try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
             const release = { version: (pinned && pinned.version) || latest || DEFAULT_CORE_RELEASE.version, files: (pinned && pinned.files) || {} };
             const body = JSON.stringify(release);
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
@@ -1139,7 +1121,7 @@ export async function onRequest(context) {
             const pinnedRelease = await resolveCoreRelease(db);
             const pinned = pinnedRelease !== DEFAULT_CORE_RELEASE ? pinnedRelease : null;
             let latest = null;
-            try { latest = (await fetchSingboxVersions(env)).versions[0] || null; } catch (e) {}
+            try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
             const release = { pinned: pinned ? pinned.version : null, latest, fallback: DEFAULT_CORE_RELEASE.version, files: pinned ? pinned.files : {} };
             const body = JSON.stringify(release);
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
@@ -1166,7 +1148,7 @@ export async function onRequest(context) {
     if (action === "core_versions") {
         if (!(await verifyAuth(request.headers.get("Authorization"), request, db, env, context))) return new Response("Unauthorized", { status: 401 });
         try {
-            const result = await fetchSingboxVersions(env);
+            const result = await fetchSingboxVersions();
             return Response.json({ success: true, versions: result.versions, stale: result.stale });
         } catch (error) {
             return Response.json({ error: `Failed to fetch sing-box releases: ${error.message}` }, { status: 502 });
