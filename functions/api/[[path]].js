@@ -94,18 +94,30 @@ async function pushCoreUpdateToAll(env, db) {
     } catch (e) {}
 }
 
-// 自动更新（面板侧）：每 24 小时检测一次最新稳定版（cron 每 5 分钟跑一次但由时间戳节流），
-// 有新版本 → 更新「当前目标版本」→ 推送全部节点；force=true 跳过节流（开启开关时立即检测）
+// 自动更新（面板侧）：严格 24 小时检测一次。
+// cron 本身仍 5 分钟触发（掉线检测需要），但内核检查走「内存时间戳」门闩：
+// 24h 窗口内直接 return，不产生任何 D1 读 / GitHub 请求，零额度消耗。
+// force=true 跳过所有节流（面板开启开关时立即检测）。
+const coreAutoState = { nextCheckAt: 0 };
+const CORE_AUTO_INTERVAL = 24 * 3600 * 1000;
+
 async function autoCoreAdvance(env, db, force = false) {
-    if (!(await readCoreAuto(db))) return;
+    const now = Date.now();
+    if (!force && now < coreAutoState.nextCheckAt) return; // 内存门闩：窗口内零请求
+    if (!(await readCoreAuto(db))) {
+        coreAutoState.nextCheckAt = now + CORE_AUTO_INTERVAL; // 开关关闭：24h 内不再碰 D1（开关走 force 路径）
+        return;
+    }
+    const last = Number(await db.prepare("SELECT val FROM sys_config WHERE key = 'core_auto_last_check'").first().then(row => row?.val || 0).catch(() => 0));
     if (!force) {
-        const last = Number(await db.prepare("SELECT val FROM sys_config WHERE key = 'core_auto_last_check'").first().then(row => row?.val || 0).catch(() => 0));
-        if (Date.now() - last < 24 * 3600 * 1000) return;
+        const dueAt = last + CORE_AUTO_INTERVAL;
+        if (now < dueAt) { coreAutoState.nextCheckAt = dueAt; return; }
     }
     let latest = null;
     try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
-    if (!latest) return; // 本次拉取失败，下一轮 cron 重试
-    if (!force) { try { await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_auto_last_check', ?, ?)").bind(String(Date.now()), Date.now()).run(); } catch (e) {} }
+    if (!latest) { coreAutoState.nextCheckAt = now + 5 * 60 * 1000; return; } // 拉取失败仅 5 分钟后重试，不浪费额度
+    coreAutoState.nextCheckAt = now + CORE_AUTO_INTERVAL;
+    if (!force) { try { await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_auto_last_check', ?, ?)").bind(String(now), now).run(); } catch (e) {} }
     const current = await resolveCoreTarget(db);
     if (latest === current.version) return;
     await writeCoreTarget(db, latest, 'auto');
