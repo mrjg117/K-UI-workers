@@ -21,11 +21,12 @@ set -eu
 #   --user NAME                       专用用户名（默认 kui）
 #   --legacy                          强制 root 全量安装
 #   --no-tune                         跳过 root 阶段的 BBR/conntrack sysctl 调优
+#   --container                       容器内安装：不注册 systemd/openrc 服务、不装住宅代理
 # ==========================================
 
 API_URL=""; VPS_IP=""; TOKEN=""; PROXY_API_URL=""
 KUI_USER="${KUI_USER:-kui}"
-LEGACY=0; NO_TUNE=0; USER_PHASE=0
+LEGACY=0; NO_TUNE=0; USER_PHASE=0; CONTAINER=0
 
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -35,6 +36,7 @@ while [ "$#" -gt 0 ]; do
         --proxy-api) [ "$#" -ge 2 ] || { echo "--proxy-api 缺少参数"; exit 1; }; PROXY_API_URL="$2"; shift ;;
         --user) [ "$#" -ge 2 ] || { echo "--user 缺少参数"; exit 1; }; KUI_USER="$2"; shift ;;
         --legacy) LEGACY=1 ;;
+        --container) CONTAINER=1 ;;
         --no-tune) NO_TUNE=1 ;;
         --user-phase) USER_PHASE=1 ;;
         *) echo "未知参数: $1"; exit 1 ;;
@@ -475,7 +477,9 @@ detect_init_system() {
     else echo none; fi
 }
 INIT_SYS=$(detect_init_system)
-[ "$INIT_SYS" != none ] || { echo "❌ 需要正在运行的 systemd 或 OpenRC"; exit 1; }
+if [ "$CONTAINER" != "1" ] && [ "$INIT_SYS" = none ]; then
+    echo "❌ 需要正在运行的 systemd 或 OpenRC"; exit 1
+fi
 
 INSTALL_SUCCESS=0
 BACKUP_DIR=$(mktemp -d /tmp/kui-install-backup.XXXXXX)
@@ -558,7 +562,7 @@ rm -f /usr/bin/sing-box
 install_singbox_core "/usr/bin"
 
 echo "[4.5/7] ⚙️ 正在应用网络内核调优（BBR / QUIC / conntrack）..."
-apply_sysctl_tune
+[ "$CONTAINER" = "1" ] || apply_sysctl_tune
 
 echo "[5/7] 📂 初始化 KUI 工作目录与环境..."
 mkdir -p /opt/kui /etc/sing-box
@@ -593,6 +597,19 @@ while true; do
 done
 EOF
 chmod 700 /opt/kui/run-agent.sh
+
+if [ "$CONTAINER" = "1" ]; then
+    echo "[6/7] ⏭️ 容器模式：由 docker 前台运行 /opt/kui/run-agent.sh，跳过系统服务注册"
+    echo "[7/7] ⏭️ 容器模式：跳过住宅代理模块"
+    INSTALL_SUCCESS=1
+    rm -rf "$BACKUP_DIR"
+    trap - EXIT INT TERM
+    echo "=========================================="
+    echo " 🎉 KUI 容器内安装完成！"
+    echo " 节点 IP: ${VPS_IP}"
+    echo "=========================================="
+    exit 0
+fi
 
 echo "[6/7] 🛡️ 智能注册底层守护进程并启动..."
 if [ "$OS" = "alpine" ]; then
