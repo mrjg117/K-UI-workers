@@ -1067,8 +1067,12 @@ def build_chain_outbound(target, tag):
         return None
     return outbound
 
-def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_outbound=None, warp_mode="off"):
+def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_outbound=None, warp_mode="off", hy2_masquerade=""):
     global proxy_port_conflict
+    _installed_core = get_installed_core_version()
+    _gecko_supported = bool(_installed_core) and _core_version_cmp(_installed_core, "1.14.0") >= 0
+    _masquerade_supported = bool(_installed_core) and _core_version_cmp(_installed_core, "1.11.0") >= 0
+    masquerade_url = str(hy2_masquerade or "").strip() if _masquerade_supported else ""
     singbox_config = {
         "log": {"level": "warn"},
         "inbounds": [],
@@ -1124,7 +1128,12 @@ def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_ou
         
         if proto == "VLESS": singbox_config["inbounds"].append({"type": "vless", "tag": in_tag, "listen": "::", "listen_port": port, "users": [{"uuid": node["uuid"]}]})
         elif proto in ["XTLS-Reality", "Reality"]: singbox_config["inbounds"].append({"type": "vless", "tag": in_tag, "listen": "::", "listen_port": port, "users": [{"uuid": node["uuid"], "flow": "xtls-rprx-vision"}], "tls": {"enabled": True, "server_name": sni, "reality": {"enabled": True, "handshake": {"server": sni, "server_port": 443}, "private_key": node["private_key"], "short_id": [node["short_id"]]}}})
-        elif proto == "Hysteria2": singbox_config["inbounds"].append({"type": "hysteria2", "tag": in_tag, "listen": "::", "listen_port": port, "users": [{"password": node["uuid"]}], "tls": {"enabled": True, "alpn": ["h3"], "certificate_path": cert_path, "key_path": key_path}})
+        elif proto == "Hysteria2":
+            hy2_inbound = {"type": "hysteria2", "tag": in_tag, "listen": "::", "listen_port": port, "users": [{"password": node["uuid"]}], "tls": {"enabled": True, "alpn": ["h3"], "certificate_path": cert_path, "key_path": key_path}}
+            obfs_password = str(node.get("hy2_obfs") or "").strip()
+            if obfs_password and _gecko_supported: hy2_inbound["obfs"] = {"type": "gecko", "password": obfs_password}
+            if masquerade_url: hy2_inbound["masquerade"] = masquerade_url
+            singbox_config["inbounds"].append(hy2_inbound)
         elif proto == "TUIC": singbox_config["inbounds"].append({"type": "tuic", "tag": in_tag, "listen": "::", "listen_port": port, "users": [{"uuid": node["uuid"], "password": node["private_key"]}], "tls": {"enabled": True, "alpn": ["h3"], "certificate_path": cert_path, "key_path": key_path}})
         elif proto == "Trojan": singbox_config["inbounds"].append({"type": "trojan", "tag": in_tag, "listen": "::", "listen_port": port, "users": [{"password": node["private_key"]}], "tls": {"enabled": True, "server_name": sni, "certificate_path": cert_path, "key_path": key_path}})
         elif proto == "H2-Reality": singbox_config["inbounds"].append({"type": "vless", "tag": in_tag, "listen": "::", "listen_port": port, "users": [{"uuid": node["uuid"]}], "tls": {"enabled": True, "server_name": sni, "alpn": ["h2", "http/1.1"], "reality": {"enabled": True, "handshake": {"server": sni, "server_port": 443}, "private_key": node["private_key"], "short_id": [node["short_id"]]}}, "transport": {"type": "http", "host": [sni], "path": "/"}})
@@ -1583,10 +1592,11 @@ def fetch_and_apply_configs():
             else:
                 runtime_socks = {}
             runtime_warp = runtime_egress[5:] if runtime_egress.startswith("warp_") else "off"
-            config_hash = hashlib.sha256(json.dumps({"nodes": nodes, "egress": runtime_egress}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            hy2_masquerade = str(data.get("hy2_masquerade") or "").strip()
+            config_hash = hashlib.sha256(json.dumps({"nodes": nodes, "egress": runtime_egress, "hy2_masquerade": hy2_masquerade}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             try:
                 if runtime_egress == "residential" and not residential.get("available"): raise RuntimeError("residential proxy is unavailable")
-                build_singbox_config(nodes, current_proxy_config, peers, mesh, runtime_socks, runtime_warp)
+                build_singbox_config(nodes, current_proxy_config, peers, mesh, runtime_socks, runtime_warp, hy2_masquerade)
                 if apply_egress_change:
                     egress_ip = _warp_exit_ip if runtime_egress.startswith("warp_") else (_residential_exit_ip if runtime_egress == "residential" else "")
                     result = {"success": True, "component": "egress", "revision": revision, "desired_mode": desired_egress, "applied_mode": desired_egress, "rolled_back": False, "rollback_healthy": True, "applied_at": int(time.time() * 1000), "egress_ip": egress_ip}
@@ -1620,7 +1630,7 @@ def fetch_and_apply_configs():
                         else:
                             rollback_socks = {}
                         rollback_warp = applied_egress[5:] if applied_egress.startswith("warp_") else "off"
-                        build_singbox_config(nodes, current_proxy_config, peers, mesh, rollback_socks, rollback_warp)
+                        build_singbox_config(nodes, current_proxy_config, peers, mesh, rollback_socks, rollback_warp, hy2_masquerade)
                         rollback_healthy = _singbox_service_healthy()
                     except Exception:
                         rollback_healthy = False
