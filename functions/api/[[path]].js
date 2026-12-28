@@ -24,6 +24,52 @@ async function sessionToken() { const bytes = crypto.getRandomValues(new Uint8Ar
 function updateManifest(component, sha, length) { return `v1\n${component}\n${sha}\n${length}\n`; }
 
 // ==============================================
+// 共享证书库（KV）：索引低频写 + 5min 内存缓存，PEM 静态 AES-GCM 加密
+// ==============================================
+const CERT_INDEX_KEY = 'certs:index';
+const CERT_SIGNER_KEY = 'certs:signer';
+let certIndexCache = { at: 0, index: [] };
+
+async function certAesKey(env) {
+    const material = env.CERT_ENC_KEY || `${env.ADMIN_PASSWORD || 'kui'}:kui-cert-v1`;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
+    return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function certEncryptJson(env, obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await certAesKey(env);
+    const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(obj))));
+    const combined = new Uint8Array(iv.length + cipher.length);
+    combined.set(iv); combined.set(cipher, iv.length);
+    return base64Bytes(combined);
+}
+
+async function certDecryptJson(env, text) {
+    const raw = decodeBase64Bytes(text);
+    const iv = raw.slice(0, 12), cipher = raw.slice(12);
+    const key = await certAesKey(env);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+    return JSON.parse(new TextDecoder().decode(plain));
+}
+
+async function getCertIndex(env, force = false) {
+    if (!env.CERT_KV) return [];
+    if (!force && Date.now() - certIndexCache.at < 5 * 60 * 1000) return certIndexCache.index;
+    let index = [];
+    try { index = JSON.parse((await env.CERT_KV.get(CERT_INDEX_KEY)) || '[]'); } catch (e) {}
+    if (!Array.isArray(index)) index = [];
+    certIndexCache = { at: Date.now(), index };
+    return index;
+}
+
+async function putCertIndex(env, index) {
+    if (!env.CERT_KV) throw new Error('CERT_KV binding is unavailable');
+    await env.CERT_KV.put(CERT_INDEX_KEY, JSON.stringify(index));
+    certIndexCache = { at: Date.now(), index };
+}
+
+// ==============================================
 // sing-box 内核版本清单（在线升级用）
 // 默认与 kui.sh 安装版本一致；管理员可通过 POST /api/core_release 覆盖
 // （body: {"version":"x.y.z","files":{"linux-amd64-glibc":"<sha256>",...}}，
@@ -1196,6 +1242,24 @@ export async function onRequest(context) {
             const mac = await hmacHex(server.agent_token, `v1\ncore-latest\n${sha256}\n`);
             return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Core-SHA256': sha256, 'X-Core-MAC': mac } });
         }
+        // 共享证书下发：复用 agent_update 的 SHA256 + HMAC 签名通道
+        if (component.startsWith('cert:')) {
+            const certId = component.slice(5);
+            if (!/^[A-Za-z0-9_-]{1,64}$/.test(certId)) return Response.json({ error: 'Invalid cert id' }, { status: 400 });
+            if (!env.CERT_KV) return Response.json({ error: 'CERT_KV binding is unavailable' }, { status: 503 });
+            const entry = (await getCertIndex(env)).find(c => c.id === certId);
+            if (!entry) return new Response('Certificate not found', { status: 404 });
+            const stored = await env.CERT_KV.get(`certs:file:${certId}`);
+            if (!stored) return new Response('Certificate payload not found', { status: 404 });
+            let payload;
+            try { payload = await certDecryptJson(env, stored); } catch (e) { return new Response('Certificate decrypt failed', { status: 500 }); }
+            const body = JSON.stringify(payload);
+            const encoded = new TextEncoder().encode(body);
+            const digest = await crypto.subtle.digest('SHA-256', encoded);
+            const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
+            const mac = await hmacHex(server.agent_token, updateManifest(component, sha256, encoded.byteLength));
+            return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Agent-SHA256': sha256, 'X-Agent-Manifest-Version': '1', 'X-Agent-Length': String(encoded.byteLength), 'X-Agent-MAC': mac, 'X-Cert-Version': String(entry.version || 1) } });
+        }
         if (!env.ASSETS) return Response.json({ error: 'ASSETS binding is unavailable' }, { status: 503 });
         const assets = { agent: '/vps/agent.py', 'realtime-client': '/vps/realtime_client.py', 'proxy-manager': '/vps/lite_manager.py', 'proxy-server': '/vps/proxy_server.py', 'proxy-installer': '/vps/residential-proxy.sh', 'full-installer': '/vps/kui.sh', 'mgmt': '/vps/kui-mgmt.sh' };
         if (!assets[component]) return Response.json({ error: 'Unknown agent component' }, { status: 400 });
@@ -1212,6 +1276,56 @@ export async function onRequest(context) {
     }
 
     // 管理端：sing-box 内核版本管理（参考 3x-ui：版本列表 + 自选任意版本）
+    // 管理端：共享证书库（KV 索引 + 签发节点设置）
+    if (action === "certs") {
+        if (!(await verifyAuth(request.headers.get("Authorization"), request, db, env, context))) return new Response("Unauthorized", { status: 401 });
+        if (!env.CERT_KV) return Response.json({ error: 'CERT_KV binding is unavailable' }, { status: 503 });
+        if (request.method === "GET") {
+            const index = await getCertIndex(env);
+            const signer = (await env.CERT_KV.get(CERT_SIGNER_KEY)) || '';
+            return Response.json({ index, signer });
+        }
+        const body = await readJsonBody(request, 8 * 1024);
+        if (body.op === 'signer') {
+            const ip = String(body.ip || '').trim();
+            if (ip && !(await db.prepare('SELECT ip FROM servers WHERE ip = ?').bind(ip).first())) return Response.json({ error: 'Signer must be a registered VPS' }, { status: 400 });
+            await env.CERT_KV.put(CERT_SIGNER_KEY, ip);
+            return Response.json({ success: true, signer: ip });
+        }
+        if (body.op === 'delete') {
+            const id = String(body.id || '').trim();
+            if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return Response.json({ error: 'Invalid cert id' }, { status: 400 });
+            await putCertIndex(env, (await getCertIndex(env)).filter(c => c.id !== id));
+            await env.CERT_KV.delete(`certs:file:${id}`);
+            return Response.json({ success: true });
+        }
+        return Response.json({ error: 'Unsupported cert operation' }, { status: 400 });
+    }
+
+    // 签发节点上传证书（HMAC 鉴权；指定签发节点后仅该节点可写）
+    if (action === "cert_upload" && request.method === "POST") {
+        const ip = String(new URL(request.url).searchParams.get('ip') || '').trim();
+        if (!(await verifyAgent(request.headers.get('Authorization'), ip, db, env))) return new Response('Unauthorized', { status: 401 });
+        if (!env.CERT_KV) return Response.json({ error: 'CERT_KV binding is unavailable' }, { status: 503 });
+        const signer = (await env.CERT_KV.get(CERT_SIGNER_KEY)) || '';
+        if (signer && signer !== ip) return Response.json({ error: 'Node is not the designated certificate signer' }, { status: 403 });
+        const body = await readJsonBody(request, 32 * 1024);
+        const id = String(body.id || '').trim();
+        const domains = Array.isArray(body.domains) ? body.domains.map(d => String(d || '').trim().toLowerCase()).filter(d => /^[a-z0-9.*-]+(\.[a-z0-9.*-]+)*$/.test(d) && d.length <= 128).slice(0, 32) : [];
+        const cert = String(body.cert || '').trim();
+        const key = String(body.key || '').trim();
+        const notAfter = Number(body.not_after || 0);
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || !domains.length || !cert.includes('BEGIN CERTIFICATE') || !key.includes('PRIVATE KEY') || !Number.isFinite(notAfter) || notAfter <= 0) return Response.json({ error: 'Invalid certificate payload' }, { status: 400 });
+        const index = await getCertIndex(env, true);
+        const prev = index.find(c => c.id === id);
+        const version = (prev?.version || 0) + 1;
+        const digest = await sha256(cert + '\n' + key);
+        await env.CERT_KV.put(`certs:file:${id}`, await certEncryptJson(env, { cert, key }));
+        const entry = { id, domains, version, sha256: digest, not_after: notAfter, issuer_ip: ip, updated_at: Date.now() };
+        await putCertIndex(env, [...index.filter(c => c.id !== id), entry]);
+        return Response.json({ success: true, id, version, sha256: digest });
+    }
+
     if (action === "core_versions") {
         if (!(await verifyAuth(request.headers.get("Authorization"), request, db, env, context))) return new Response("Unauthorized", { status: 401 });
         try {
@@ -1453,7 +1567,7 @@ export async function onRequest(context) {
         const serverAuth = await db.prepare("SELECT agent_token FROM servers WHERE ip = ?").bind(ip).first();
         const realtime = await db.prepare("SELECT val FROM sys_config WHERE key = 'realtime_url'").first();
         const masquerade = await db.prepare("SELECT val FROM sys_config WHERE key = 'hy2_masquerade'").first();
-        return Response.json({ success: true, configs: machineNodes, agent_token: serverAuth && serverAuth.agent_token || '', proxy: proxyCfg, residential_outbound, egress, realtime_url: env.REALTIME_URL || realtime && realtime.val || '', hy2_masquerade: (masquerade && masquerade.val) || '' });
+        return Response.json({ success: true, configs: machineNodes, agent_token: serverAuth && serverAuth.agent_token || '', proxy: proxyCfg, residential_outbound, egress, realtime_url: env.REALTIME_URL || realtime && realtime.val || '', hy2_masquerade: (masquerade && masquerade.val) || '', cert_index: await getCertIndex(env) });
     }
 
         if (action === "egress_result" && method === "POST") {

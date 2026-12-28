@@ -20,6 +20,11 @@
       "binding": "DB"
     }
   ],
+  "kv_namespaces": [
+    {
+      "binding": "CERT_KV"
+    }
+  ],
   "triggers": {
     "crons": ["*/5 * * * *"]
   },

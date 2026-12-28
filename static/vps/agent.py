@@ -1067,7 +1067,7 @@ def build_chain_outbound(target, tag):
         return None
     return outbound
 
-def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_outbound=None, warp_mode="off", hy2_masquerade=""):
+def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_outbound=None, warp_mode="off", hy2_masquerade="", cert_index=None):
     global proxy_port_conflict
     _installed_core = get_installed_core_version()
     _gecko_supported = bool(_installed_core) and _core_version_cmp(_installed_core, "1.14.0") >= 0
@@ -1113,9 +1113,11 @@ def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_ou
         clean_uuid = node.get('uuid', '').replace('-', '')
         
         if proto in ["Hysteria2", "TUIC", "Trojan", "VLESS-WS-TLS", "AnyTLS", "Naive"]:
-            cert_path, key_path = os.path.join(_KUI_DIR, f"cert_{node['id']}.pem"), os.path.join(_KUI_DIR, f"key_{node['id']}.pem")
-            active_certs.extend([f"cert_{node['id']}.pem", f"key_{node['id']}.pem"])
-            if not os.path.exists(cert_path):
+            shared_cert, shared_key = _shared_cert_files(cert_index, sni)
+            use_shared = bool(shared_cert and os.path.exists(shared_cert) and os.path.exists(shared_key))
+            cert_path, key_path = (shared_cert, shared_key) if use_shared else (os.path.join(_KUI_DIR, f"cert_{node['id']}.pem"), os.path.join(_KUI_DIR, f"key_{node['id']}.pem"))
+            if not use_shared: active_certs.extend([f"cert_{node['id']}.pem", f"key_{node['id']}.pem"])
+            if not use_shared and not os.path.exists(cert_path):
                 parts = sni.split('.'); cn = f"{parts[-2]}.{parts[-1]}" if len(parts) >= 2 else sni
                 conf_path = os.path.join(_KUI_DIR, f"cert_{node['id']}.conf")
                 with open(conf_path, "w") as f: f.write(f"[req]\ndistinguished_name = req_distinguished_name\nx509_extensions = v3_req\nprompt = no\n[req_distinguished_name]\nCN = {cn}\n[v3_req]\nsubjectAltName = @alt_names\n[alt_names]\nDNS = {sni}\n")
@@ -1527,6 +1529,73 @@ def report_proxy_status():
     except Exception as error:
         print(f"[agent] proxy status report failed: {error}", flush=True)
 
+def _cert_domain_matches(domains, sni):
+    host = str(sni or "").strip().lower()
+    if not host: return False
+    for pattern in (domains or []):
+        p = str(pattern or "").strip().lower()
+        if p.startswith("*."):
+            suffix = p[1:]
+            if host.endswith(suffix) and host != p[2:]: return True
+        elif host == p: return True
+    return False
+
+def _shared_cert_files(cert_index, sni):
+    for entry in (cert_index or []):
+        if _cert_domain_matches(entry.get("domains"), sni):
+            cid = str(entry.get("id") or "")
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cid):
+                return os.path.join(_KUI_DIR, f"shared_{cid}.pem"), os.path.join(_KUI_DIR, f"shared_{cid}.key")
+    return None, None
+
+def sync_shared_cert(cert_index):
+    """按面板 cert_index 版本拉取共享证书，校验 HMAC/SHA256 与公私钥匹配后原子替换。"""
+    version_file = os.path.join(_KUI_DIR, ".cert-versions.json")
+    try:
+        with open(version_file, "r") as f: local_versions = json.load(f)
+        if not isinstance(local_versions, dict): local_versions = {}
+    except Exception: local_versions = {}
+    for entry in (cert_index or []):
+        cid = str(entry.get("id") or "")
+        try: ver = int(entry.get("version") or 0)
+        except (TypeError, ValueError): ver = 0
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cid) or ver <= 0: continue
+        try: local_ver = int(local_versions.get(cid) or 0)
+        except (TypeError, ValueError): local_ver = 0
+        if local_ver >= ver: continue
+        component = f"cert:{cid}"
+        url = f"{BASE_URL}/api/agent_update?ip={urllib.parse.quote(VPS_IP, safe='')}&component={urllib.parse.quote(component, safe='')}"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=20) as response:
+                raw = response.read(64 * 1024 + 1)
+                expected_hash = response.headers.get("X-Agent-SHA256", "").lower()
+                version = response.headers.get("X-Agent-Manifest-Version", "")
+                length = response.headers.get("X-Agent-Length", "")
+                supplied_mac = response.headers.get("X-Agent-MAC", "").lower()
+            manifest = f"v1\n{component}\n{expected_hash}\n{len(raw)}\n".encode()
+            expected_mac = hmac.new(TOKEN.encode(), manifest, hashlib.sha256).hexdigest()
+            if not raw or len(raw) > 64 * 1024 or version != "1" or length != str(len(raw)) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash) or not hmac.compare_digest(supplied_mac, expected_mac) or hashlib.sha256(raw).hexdigest() != expected_hash:
+                raise ValueError(f"{component} checksum mismatch")
+            payload = json.loads(raw.decode("utf-8"))
+            cert_pem, key_pem = str(payload.get("cert") or ""), str(payload.get("key") or "")
+            if "BEGIN CERTIFICATE" not in cert_pem or "PRIVATE KEY" not in key_pem: raise ValueError("invalid PEM")
+            cert_tmp = os.path.join(_KUI_DIR, f"shared_{cid}.pem.tmp")
+            key_tmp = os.path.join(_KUI_DIR, f"shared_{cid}.key.tmp")
+            with open(cert_tmp, "w") as f: f.write(cert_pem)
+            with open(key_tmp, "w") as f: f.write(key_pem)
+            os.chmod(cert_tmp, 0o644); os.chmod(key_tmp, 0o600)
+            pub_cert = subprocess.run(["openssl", "x509", "-noout", "-pubkey", "-in", cert_tmp], capture_output=True, text=True, timeout=10)
+            pub_key = subprocess.run(["openssl", "pkey", "-pubout", "-in", key_tmp], capture_output=True, text=True, timeout=10)
+            if pub_cert.returncode != 0 or pub_key.returncode != 0 or pub_cert.stdout.strip() != pub_key.stdout.strip():
+                raise ValueError("cert/key public key mismatch")
+            os.replace(cert_tmp, os.path.join(_KUI_DIR, f"shared_{cid}.pem"))
+            os.replace(key_tmp, os.path.join(_KUI_DIR, f"shared_{cid}.key"))
+            local_versions[cid] = ver
+            _write_json_state(version_file, local_versions)
+            print(f"[cert] synced shared cert {cid} v{ver}", flush=True)
+        except Exception as error:
+            print(f"[cert] sync {cid} failed: {error}", flush=True)
+
 def fetch_and_apply_configs():
     global REALTIME_URL, realtime_channel
     try:
@@ -1593,10 +1662,12 @@ def fetch_and_apply_configs():
                 runtime_socks = {}
             runtime_warp = runtime_egress[5:] if runtime_egress.startswith("warp_") else "off"
             hy2_masquerade = str(data.get("hy2_masquerade") or "").strip()
-            config_hash = hashlib.sha256(json.dumps({"nodes": nodes, "egress": runtime_egress, "hy2_masquerade": hy2_masquerade}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            cert_index = data.get("cert_index") or []
+            sync_shared_cert(cert_index)
+            config_hash = hashlib.sha256(json.dumps({"nodes": nodes, "egress": runtime_egress, "hy2_masquerade": hy2_masquerade, "cert_index": cert_index}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             try:
                 if runtime_egress == "residential" and not residential.get("available"): raise RuntimeError("residential proxy is unavailable")
-                build_singbox_config(nodes, current_proxy_config, peers, mesh, runtime_socks, runtime_warp, hy2_masquerade)
+                build_singbox_config(nodes, current_proxy_config, peers, mesh, runtime_socks, runtime_warp, hy2_masquerade, cert_index)
                 if apply_egress_change:
                     egress_ip = _warp_exit_ip if runtime_egress.startswith("warp_") else (_residential_exit_ip if runtime_egress == "residential" else "")
                     result = {"success": True, "component": "egress", "revision": revision, "desired_mode": desired_egress, "applied_mode": desired_egress, "rolled_back": False, "rollback_healthy": True, "applied_at": int(time.time() * 1000), "egress_ip": egress_ip}
@@ -1630,7 +1701,7 @@ def fetch_and_apply_configs():
                         else:
                             rollback_socks = {}
                         rollback_warp = applied_egress[5:] if applied_egress.startswith("warp_") else "off"
-                        build_singbox_config(nodes, current_proxy_config, peers, mesh, rollback_socks, rollback_warp, hy2_masquerade)
+                        build_singbox_config(nodes, current_proxy_config, peers, mesh, rollback_socks, rollback_warp, hy2_masquerade, cert_index)
                         rollback_healthy = _singbox_service_healthy()
                     except Exception:
                         rollback_healthy = False
