@@ -94,14 +94,20 @@ async function pushCoreUpdateToAll(env, db) {
     } catch (e) {}
 }
 
-// 自动更新（面板侧）：cron 每 5 分钟检测最新稳定版，
-// 有新版本 → 更新「当前目标版本」→ 推送全部节点
-async function autoCoreAdvance(env, db) {
+// 自动更新（面板侧）：每 24 小时检测一次最新稳定版（cron 每 5 分钟跑一次但由时间戳节流），
+// 有新版本 → 更新「当前目标版本」→ 推送全部节点；force=true 跳过节流（开启开关时立即检测）
+async function autoCoreAdvance(env, db, force = false) {
     if (!(await readCoreAuto(db))) return;
-    const current = await resolveCoreTarget(db);
+    if (!force) {
+        const last = Number(await db.prepare("SELECT val FROM sys_config WHERE key = 'core_auto_last_check'").first().then(row => row?.val || 0).catch(() => 0));
+        if (Date.now() - last < 24 * 3600 * 1000) return;
+    }
     let latest = null;
     try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
-    if (!latest || latest === current.version) return;
+    if (!latest) return; // 本次拉取失败，下一轮 cron 重试
+    if (!force) { try { await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_auto_last_check', ?, ?)").bind(String(Date.now()), Date.now()).run(); } catch (e) {} }
+    const current = await resolveCoreTarget(db);
+    if (latest === current.version) return;
     await writeCoreTarget(db, latest, 'auto');
     await pushCoreUpdateToAll(env, db);
 }
@@ -1249,8 +1255,8 @@ export async function onRequest(context) {
             try { body = await request.json(); } catch (e) { return Response.json({ error: 'Invalid JSON body' }, { status: 400 }); }
             const auto = body?.auto === true || body?.auto === 'true';
             await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_auto', ?, ?)").bind(auto ? 'true' : 'false', Date.now()).run();
-            // 开启时立即跑一轮检测，让开关即时生效
-            if (auto) context.waitUntil(autoCoreAdvance(env, db).catch(() => {}));
+            // 开启时立即跑一轮检测（跳过 24h 节流），让开关即时生效
+            if (auto) context.waitUntil(autoCoreAdvance(env, db, true).catch(() => {}));
             return Response.json({ success: true, auto, ...(await resolveCoreTarget(db)) });
         }
         return new Response('Method Not Allowed', { status: 405 });
