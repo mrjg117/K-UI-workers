@@ -1596,6 +1596,62 @@ def sync_shared_cert(cert_index):
         except Exception as error:
             print(f"[cert] sync {cid} failed: {error}", flush=True)
 
+def _ensure_cert_signer():
+    """签发节点按需从面板拉取 cert-signer.sh（复用 SHA256 + HMAC 校验）。"""
+    path = os.path.join(_KUI_DIR, "cert-signer.sh")
+    if os.path.exists(path): return path
+    component = "signer"
+    url = f"{BASE_URL}/api/agent_update?ip={urllib.parse.quote(VPS_IP, safe='')}&component={component}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=20) as response:
+            raw = response.read(64 * 1024 + 1)
+            expected_hash = response.headers.get("X-Agent-SHA256", "").lower()
+            version = response.headers.get("X-Agent-Manifest-Version", "")
+            length = response.headers.get("X-Agent-Length", "")
+            supplied_mac = response.headers.get("X-Agent-MAC", "").lower()
+        manifest = f"v1\n{component}\n{expected_hash}\n{len(raw)}\n".encode()
+        expected_mac = hmac.new(TOKEN.encode(), manifest, hashlib.sha256).hexdigest()
+        if not raw or len(raw) > 64 * 1024 or version != "1" or length != str(len(raw)) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash) or not hmac.compare_digest(supplied_mac, expected_mac) or hashlib.sha256(raw).hexdigest() != expected_hash:
+            raise ValueError("signer checksum mismatch")
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f: f.write(raw)
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, path)
+        print("[cert] cert-signer.sh deployed", flush=True)
+        return path
+    except Exception as error:
+        print(f"[cert] signer deploy failed: {error}", flush=True)
+        return None
+
+def _handle_cert_commands(data):
+    """签发节点执行面板下发的签发/续期指令；续期 24h 节流，失败不影响配置同步。"""
+    issue = data.get("cert_issue")
+    renew = bool(data.get("cert_renew"))
+    if not issue and not renew: return
+    signer = _ensure_cert_signer()
+    if not signer: return
+    last_file = os.path.join(_KUI_DIR, ".cert-renew-last")
+    now = time.time()
+    if renew and not issue:
+        try:
+            if now - float(open(last_file).read().strip() or 0) < 24 * 3600: return
+        except Exception: pass
+    cmd = ["sh", signer]
+    if issue and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(issue.get("id") or "")):
+        domains = ",".join(str(d).strip() for d in (issue.get("domains") or []) if str(d).strip())
+        if not domains: return
+        cmd += ["issue", str(issue["id"]), domains]
+    elif renew:
+        cmd += ["renew"]
+    else:
+        return
+    try:
+        if renew: open(last_file, "w").write(str(now))
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        print(f"[cert] signer cmd rc={result.returncode} {(result.stdout or result.stderr).strip()[-300:]}", flush=True)
+    except Exception as error:
+        print(f"[cert] signer cmd failed: {error}", flush=True)
+
 def fetch_and_apply_configs():
     global REALTIME_URL, realtime_channel
     try:
@@ -1664,6 +1720,7 @@ def fetch_and_apply_configs():
             hy2_masquerade = str(data.get("hy2_masquerade") or "").strip()
             cert_index = data.get("cert_index") or []
             sync_shared_cert(cert_index)
+            _handle_cert_commands(data)
             config_hash = hashlib.sha256(json.dumps({"nodes": nodes, "egress": runtime_egress, "hy2_masquerade": hy2_masquerade, "cert_index": cert_index}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             try:
                 if runtime_egress == "residential" and not residential.get("available"): raise RuntimeError("residential proxy is unavailable")

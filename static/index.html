@@ -914,6 +914,42 @@
                     </div>
 
                     <div class="bg-white/60 backdrop-blur-xl p-8 rounded-[2.5rem] border border-white shadow-xl shadow-slate-200/40">
+                        <h3 class="text-xl font-black text-slate-800 mb-2 flex items-center gap-2">📜 共享证书管理（KV）</h3>
+                        <p class="text-xs text-slate-500 mb-5 font-medium">选一台节点当签发节点，该节点只须配一次 <code>CF_TOKEN</code>（Cloudflare DNS 编辑权限）环境变量；签发脚本由面板自动下发。签发/续期后的证书集中存 KV，所有节点按 SNI 自动匹配域名并热重载，到期前 30 天自动续期并重分发。节点 SNI 填证书覆盖的域名即可。</p>
+                        <div class="flex flex-wrap items-end gap-3 mb-5">
+                            <div class="min-w-[220px]">
+                                <label class="block text-xs font-bold text-slate-500 mb-1">签发节点</label>
+                                <select v-model="certSigner" class="w-full bg-white/50 border p-3 rounded-xl text-sm font-medium text-slate-700">
+                                    <option value="">未指定</option>
+                                    <option v-for="s in servers" :key="s.ip" :value="s.ip">{{ s.name || s.ip }} ({{ s.ip }})</option>
+                                </select>
+                            </div>
+                            <button @click="saveCertSigner" class="bg-slate-800 text-white px-5 py-3 rounded-2xl font-bold hover:bg-slate-700 transition-all">保存签发节点</button>
+                        </div>
+                        <div class="flex flex-wrap items-end gap-3 mb-5">
+                            <div class="w-36">
+                                <label class="block text-xs font-bold text-slate-500 mb-1">证书 ID</label>
+                                <input v-model="certNewId" placeholder="shared" class="w-full bg-white/50 border p-3 rounded-xl text-sm font-medium text-slate-700 outline-none">
+                            </div>
+                            <div class="flex-1 min-w-[240px]">
+                                <label class="block text-xs font-bold text-slate-500 mb-1">域名列表（逗号分隔，支持通配符）</label>
+                                <input v-model="certNewDomains" placeholder="hy2.example.com,*.example.com" class="w-full bg-white/50 border p-3 rounded-xl text-sm font-medium text-slate-700 outline-none">
+                            </div>
+                            <button @click="issueSharedCert" class="bg-indigo-600 text-white px-5 py-3 rounded-2xl font-bold hover:bg-indigo-700 transition-all">下发签发指令</button>
+                        </div>
+                        <div v-if="certIndex.length" class="space-y-2">
+                            <div v-for="c in certIndex" :key="c.id" class="flex flex-wrap items-center gap-3 bg-white/60 p-3 rounded-xl text-xs">
+                                <span class="font-black text-indigo-600">{{ c.id }}</span>
+                                <span class="text-slate-600 font-medium">{{ (c.domains || []).join(', ') }}</span>
+                                <span class="px-2 py-0.5 rounded-lg font-bold" :class="certDaysLeft(c.not_after) < 30 ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-600'">剩余 {{ certDaysLeft(c.not_after) }} 天</span>
+                                <span class="text-slate-400">v{{ c.version }} · {{ c.issuer_ip }}</span>
+                                <button @click="deleteSharedCert(c.id)" class="ml-auto text-rose-500 font-bold hover:underline">删除</button>
+                            </div>
+                        </div>
+                        <p v-else class="text-xs text-slate-400">暂无共享证书，节点当前使用自签证书。</p>
+                    </div>
+
+                    <div class="bg-white/60 backdrop-blur-xl p-8 rounded-[2.5rem] border border-white shadow-xl shadow-slate-200/40">
                         <h3 class="text-xl font-black text-slate-800 mb-2 flex items-center gap-2">⚡ Realtime 状态频率策略</h3>
                         <p class="text-xs text-slate-500 mb-5 font-medium">全局影响所有 VPS 的 Core 与 Proxy Agent。节点配置、出口切换、应用结果、上线和掉线仍会立即推送。</p>
                         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1108,6 +1144,7 @@
                 let publicRealtimeSocket = null; let publicRealtimeReconnectTimer = null; let publicRealtimeFallbackTimer = null; let publicRealtimeConnectTimer = null; let publicRealtimeActivityTimer = null; let publicRealtimeDisconnectedAt = 0; let publicRealtimeRetryDelay = 10000;
                 const newVps = ref({ name: '', ip: '', os: 'debian' }); const newNodeParams = reactive({}); const newUser = reactive({ username: '', password: '', traffic_limit_gb: '', expire_date: '' }); const newGroupName = ref(''); const groupDrafts = reactive({});
                 const mySubToken = ref(''); const siteTitle = ref(''); const siteTitleInput = ref(''); const userNewPassword = ref(''); const hy2Masquerade = ref('');
+                const certIndex = ref([]); const certSigner = ref(''); const certNewId = ref('shared'); const certNewDomains = ref('');
                 const batchStartPort = reactive({}); const batchUser = reactive({}); 
                 const thirdPartySubscriptions = ref([]); const newThirdParty = reactive({ name: '', url: '' }); const loadingThirdParty = ref(false);
                 
@@ -1498,6 +1535,7 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
                         if (data.mySubToken) mySubToken.value = data.mySubToken;
                         if (data.realtimeUrl && data.realtimeUrl !== realtimeUrl.value) { realtimeUrl.value = data.realtimeUrl; connectRealtime(); }
                         if (typeof data.hy2Masquerade === 'string') hy2Masquerade.value = data.hy2Masquerade;
+                        if (isLoggedIn.value && role.value === 'admin') loadCertInfo();
                         servers.value.forEach(s => { 
                             if(!newNodeParams[s.ip]) newNodeParams[s.ip] = { protocol: 'XTLS-Reality', port: 443, username: 'admin', sni: '', hy2_obfs: '', relay_type: 'external', target_ip: '', target_port: '', target_id: '', traffic_limit_gb: '', expire_date: '' };
                             if(!deployOsMap[s.ip]) deployOsMap[s.ip] = 'debian'; if(!batchStartPort[s.ip]) batchStartPort[s.ip] = ''; if(!batchUser[s.ip]) batchUser[s.ip] = 'admin';
@@ -1632,6 +1670,11 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
 
                 const saveSiteTitle = async () => { if(!siteTitleInput.value) return alert('名称不能为空！'); await fetchApi('/api/settings', { method: 'POST', body: JSON.stringify({ site_title: siteTitleInput.value }) }); siteTitle.value = siteTitleInput.value; alert('✅ KUI 聚合面板名称保存成功！'); };
                 const saveHy2Masquerade = async () => { try { await fetchApi('/api/settings', { method: 'POST', body: JSON.stringify({ hy2_masquerade: hy2Masquerade.value.trim() }) }); alert('✅ 伪装站已保存，节点将在下次配置同步时生效'); } catch (e) { alert('保存失败: ' + (e.message || e)); } };
+                const certDaysLeft = (notAfter) => Math.ceil(((Number(notAfter) || 0) - Date.now()) / 86400000);
+                const loadCertInfo = async (force = false) => { if (!force && Date.now() - (loadCertInfo._at || 0) < 60000) return; loadCertInfo._at = Date.now(); try { const d = await (await fetchApi('/api/certs')).json(); certIndex.value = d.index || []; certSigner.value = d.signer || ''; } catch (e) {} };
+                const saveCertSigner = async () => { try { await fetchApi('/api/certs', { method: 'POST', body: JSON.stringify({ op: 'signer', ip: certSigner.value }) }); alert('✅ 签发节点已保存'); loadCertInfo(true); } catch (e) { alert('保存失败: ' + (e.message || e)); } };
+                const issueSharedCert = async () => { const domains = certNewDomains.value.split(',').map(s => s.trim()).filter(Boolean); if (!certNewId.value.trim() || !domains.length) return alert('请填写证书 ID 与域名'); try { await fetchApi('/api/certs', { method: 'POST', body: JSON.stringify({ op: 'issue', id: certNewId.value.trim(), domains }) }); alert('✅ 签发指令已下发，签发节点将在下次配置同步时执行（约 30 秒内）'); loadCertInfo(true); } catch (e) { alert('下发失败: ' + (e.message || e)); } };
+                const deleteSharedCert = async (id) => { if (!confirm('删除证书 ' + id + '？')) return; try { await fetchApi('/api/certs', { method: 'POST', body: JSON.stringify({ op: 'delete', id }) }); loadCertInfo(true); } catch (e) { alert('删除失败: ' + (e.message || e)); } };
                 const updateUserPassword = async () => { if(!userNewPassword.value) return alert('请输入新密码'); await fetchApi('/api/user/password', { method: 'PUT', body: JSON.stringify({ password: userNewPassword.value }) }); alert('✅ 密码修改成功！请使用新密码重新登录。'); logout(); };
                 const resetMySubLink = async () => { if(confirm('🚨 危险操作！重置后系统将为您签发全新的 UUID 订阅令牌，原链接将【立即作废】！确定要继续重置吗？')) { await fetchApi('/api/user/sub_token', { method: 'PUT' }); alert('✅ 订阅令牌已刷新！'); refreshData(); } };
                 
@@ -1868,7 +1911,7 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
 
                 return { 
                     isLoggedIn, showLoginModal, loginUser, password, currentUser, role, activeTab, 
-                    servers, nodes, users, groups, newVps, newNodeParams, newUser, newGroupName, hy2Masquerade, saveHy2Masquerade,
+                    servers, nodes, users, groups, newVps, newNodeParams, newUser, newGroupName, hy2Masquerade, saveHy2Masquerade, certIndex, certSigner, certNewId, certNewDomains, certDaysLeft, loadCertInfo, saveCertSigner, issueSharedCert, deleteSharedCert,
                     login, logout, refreshData, addUser, toggleUser, deleteUser, resetUserTraffic, addGroup, saveGroup, deleteGroup, groupDraft, addVps, deleteVps, addNode, deleteNode, toggleNode, resetTraffic,
                     getNodesByIp, getVpsName, formatBytes, formatDate, getExpireText, getTrafficPercent, getPingColor, isOnline, generateCmd, generateTuneCmd, generateSubLink, copyCommand,
                     globalOnline, globalTraffic, globalSpeedIn, globalSpeedOut, deployOsMap, saveOsMap, siteTitle, siteTitleInput, saveSiteTitle, userNewPassword, updateUserPassword, resetMySubLink, generateUUIDForNewUser, batchStartPort, batchUser, deployAllProtocols,

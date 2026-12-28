@@ -1261,7 +1261,7 @@ export async function onRequest(context) {
             return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Agent-SHA256': sha256, 'X-Agent-Manifest-Version': '1', 'X-Agent-Length': String(encoded.byteLength), 'X-Agent-MAC': mac, 'X-Cert-Version': String(entry.version || 1) } });
         }
         if (!env.ASSETS) return Response.json({ error: 'ASSETS binding is unavailable' }, { status: 503 });
-        const assets = { agent: '/vps/agent.py', 'realtime-client': '/vps/realtime_client.py', 'proxy-manager': '/vps/lite_manager.py', 'proxy-server': '/vps/proxy_server.py', 'proxy-installer': '/vps/residential-proxy.sh', 'full-installer': '/vps/kui.sh', 'mgmt': '/vps/kui-mgmt.sh' };
+        const assets = { agent: '/vps/agent.py', 'realtime-client': '/vps/realtime_client.py', 'proxy-manager': '/vps/lite_manager.py', 'proxy-server': '/vps/proxy_server.py', 'proxy-installer': '/vps/residential-proxy.sh', 'full-installer': '/vps/kui.sh', 'mgmt': '/vps/kui-mgmt.sh', 'signer': '/vps/cert-signer.sh' };
         if (!assets[component]) return Response.json({ error: 'Unknown agent component' }, { status: 400 });
         const assetUrl = new URL(assets[component], request.url);
         const asset = await env.ASSETS.fetch(assetUrl);
@@ -1271,7 +1271,7 @@ export async function onRequest(context) {
         const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
         const manifest = updateManifest(component, sha256, source.byteLength);
         const mac = await hmacHex(server.agent_token, manifest);
-        const contentType = (component.endsWith('installer') || component === 'mgmt') ? 'text/x-shellscript; charset=utf-8' : 'text/x-python; charset=utf-8';
+        const contentType = (component.endsWith('installer') || component === 'mgmt' || component === 'signer') ? 'text/x-shellscript; charset=utf-8' : 'text/x-python; charset=utf-8';
         return new Response(source, { headers: { 'Content-Type': contentType, 'Cache-Control': 'no-store', 'X-Agent-SHA256': sha256, 'X-Agent-Manifest-Version': '1', 'X-Agent-Length': String(source.byteLength), 'X-Agent-MAC': mac, 'X-Proxy-Controller-Mode': env.PROXY_CTRL_URL ? 'external' : 'builtin' } });
     }
 
@@ -1286,6 +1286,15 @@ export async function onRequest(context) {
             return Response.json({ index, signer });
         }
         const body = await readJsonBody(request, 8 * 1024);
+        if (body.op === 'issue') {
+            const id = String(body.id || '').trim();
+            const domains = Array.isArray(body.domains) ? body.domains.map(d => String(d || '').trim().toLowerCase()).filter(d => /^[a-z0-9.*-]+(\.[a-z0-9.*-]+)*$/.test(d) && d.length <= 128).slice(0, 32) : [];
+            const signer = (await env.CERT_KV.get(CERT_SIGNER_KEY)) || '';
+            if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || !domains.length) return Response.json({ error: 'Invalid cert id or domains' }, { status: 400 });
+            if (!signer) return Response.json({ error: '请先在面板指定签发节点' }, { status: 400 });
+            await env.CERT_KV.put('certs:issue', JSON.stringify({ id, domains, requested_at: Date.now() }));
+            return Response.json({ success: true, signer });
+        }
         if (body.op === 'signer') {
             const ip = String(body.ip || '').trim();
             if (ip && !(await db.prepare('SELECT ip FROM servers WHERE ip = ?').bind(ip).first())) return Response.json({ error: 'Signer must be a registered VPS' }, { status: 400 });
@@ -1323,6 +1332,8 @@ export async function onRequest(context) {
         await env.CERT_KV.put(`certs:file:${id}`, await certEncryptJson(env, { cert, key }));
         const entry = { id, domains, version, sha256: digest, not_after: notAfter, issuer_ip: ip, updated_at: Date.now() };
         await putCertIndex(env, [...index.filter(c => c.id !== id), entry]);
+        const pendingIssue = await env.CERT_KV.get('certs:issue');
+        try { if (pendingIssue && JSON.parse(pendingIssue).id === id) await env.CERT_KV.delete('certs:issue'); } catch (e) {}
         return Response.json({ success: true, id, version, sha256: digest });
     }
 
@@ -1567,7 +1578,20 @@ export async function onRequest(context) {
         const serverAuth = await db.prepare("SELECT agent_token FROM servers WHERE ip = ?").bind(ip).first();
         const realtime = await db.prepare("SELECT val FROM sys_config WHERE key = 'realtime_url'").first();
         const masquerade = await db.prepare("SELECT val FROM sys_config WHERE key = 'hy2_masquerade'").first();
-        return Response.json({ success: true, configs: machineNodes, agent_token: serverAuth && serverAuth.agent_token || '', proxy: proxyCfg, residential_outbound, egress, realtime_url: env.REALTIME_URL || realtime && realtime.val || '', hy2_masquerade: (masquerade && masquerade.val) || '', cert_index: await getCertIndex(env) });
+        const certIndex = await getCertIndex(env);
+        let certRenew = false, certIssue = null;
+        if (env.CERT_KV) {
+            const signer = (await env.CERT_KV.get(CERT_SIGNER_KEY)) || '';
+            if (signer && signer === ip) {
+                certRenew = certIndex.some(c => Number(c.not_after || 0) - Date.now() < 30 * 24 * 3600 * 1000);
+                try {
+                    const pending = JSON.parse((await env.CERT_KV.get('certs:issue')) || 'null');
+                    if (pending && pending.id && Date.now() - Number(pending.requested_at || 0) < 3600 * 1000) certIssue = pending;
+                    else if (pending) await env.CERT_KV.delete('certs:issue');
+                } catch (e) {}
+            }
+        }
+        return Response.json({ success: true, configs: machineNodes, agent_token: serverAuth && serverAuth.agent_token || '', proxy: proxyCfg, residential_outbound, egress, realtime_url: env.REALTIME_URL || realtime && realtime.val || '', hy2_masquerade: (masquerade && masquerade.val) || '', cert_index: certIndex, cert_renew: certRenew, cert_issue: certIssue });
     }
 
         if (action === "egress_result" && method === "POST") {
