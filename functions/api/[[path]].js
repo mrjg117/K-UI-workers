@@ -50,6 +50,62 @@ async function resolveCoreRelease(db) {
     return DEFAULT_CORE_RELEASE;
 }
 
+// 内核目标版本（强一致语义）：core_release 行就是「当前目标版本」，
+// 全部节点以此为准；首次未设置时初始化为最新稳定版并落库
+async function resolveCoreTarget(db) {
+    try {
+        const row = await db.prepare("SELECT val FROM sys_config WHERE key = 'core_release'").first();
+        if (row?.val) {
+            const parsed = JSON.parse(row.val);
+            if (parsed && typeof parsed.version === 'string' && parsed.version && !parsed._legacy) return parsed;
+        }
+    } catch (e) {}
+    // 未设置（或旧数据）：取最新稳定版，失败回退默认版本，然后持久化为权威目标
+    let version = DEFAULT_CORE_RELEASE.version;
+    try { version = (await fetchSingboxVersions()).versions[0] || version; } catch (e) {}
+    const target = { version, files: {}, source: 'init', updated_at: Date.now() };
+    try {
+        await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_release', ?, ?)").bind(JSON.stringify(target), Date.now()).run();
+    } catch (e) {}
+    return target;
+}
+
+async function readCoreAuto(db) {
+    try {
+        const row = await db.prepare("SELECT val FROM sys_config WHERE key = 'core_auto'").first();
+        return row?.val === 'true';
+    } catch (e) { return false; }
+}
+
+async function writeCoreTarget(db, version, source, files = {}) {
+    const target = { version, files, source, updated_at: Date.now() };
+    await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_release', ?, ?)").bind(JSON.stringify(target), Date.now()).run();
+    return target;
+}
+
+// 推送内核更新命令给全部在线节点：复用 /notify → DO → config.refresh 唤醒，
+// agent 被唤醒后立即拉 core-manifest 比对升级；离线节点重连/巡检后自动对齐
+async function pushCoreUpdateToAll(env, db) {
+    try {
+        const { data } = await db.prepare("SELECT ip FROM servers").all();
+        for (const row of (data || [])) {
+            if (row?.ip) await notifyRealtimeVps(env, db, row.ip).catch(() => {});
+        }
+    } catch (e) {}
+}
+
+// 自动更新（面板侧）：cron 每 5 分钟检测最新稳定版，
+// 有新版本 → 更新「当前目标版本」→ 推送全部节点
+async function autoCoreAdvance(env, db) {
+    if (!(await readCoreAuto(db))) return;
+    const current = await resolveCoreTarget(db);
+    let latest = null;
+    try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
+    if (!latest || latest === current.version) return;
+    await writeCoreTarget(db, latest, 'auto');
+    await pushCoreUpdateToAll(env, db);
+}
+
 // 可选版本列表（参考 3x-ui getXrayVersion）：直接读 GitHub releases.atom 订阅源，
 // 无配额限制（REST API 匿名配额会被 Cloudflare 出口 IP 打满返回 403）；
 // 只保留纯 semver 稳定版（排除 1.14.0-alpha1/-rc2 等预发布），失败时回退旧缓存
@@ -1101,28 +1157,20 @@ export async function onRequest(context) {
         const component = new URL(request.url).searchParams.get('component') || 'agent';
         const server = await db.prepare('SELECT agent_token FROM servers WHERE ip = ?').bind(ip).first();
         if (!server?.agent_token) return new Response('Agent token unavailable', { status: 503 });
-        // 内核版本清单：不下发二进制，只下发「版本 + 各构建 SHA256（可选）」，
-        // Agent 收到后自行从 GitHub release 下载并校验，节省 CF 流量。
-        // 管理员锁定版本时跟随锁定；未锁定时跟随最新稳定版
+        // 内核版本清单：强一致语义，只下发面板「当前目标版本」，
+        // Agent 收到后自行从 GitHub release 下载并校验，节省 CF 流量
         if (component === 'core-manifest') {
-            const pinnedRelease = await resolveCoreRelease(db);
-            const pinned = pinnedRelease !== DEFAULT_CORE_RELEASE ? pinnedRelease : null;
-            let latest = null;
-            try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
-            const release = { version: (pinned && pinned.version) || latest || DEFAULT_CORE_RELEASE.version, files: (pinned && pinned.files) || {} };
-            const body = JSON.stringify(release);
+            const target = await resolveCoreTarget(db);
+            const body = JSON.stringify({ version: target.version, files: target.files || {}, source: target.source || 'init' });
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
             const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
             const mac = await hmacHex(server.agent_token, `v1\ncore\n${sha256}\n`);
-            return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Core-SHA256': sha256, 'X-Core-MAC': mac, 'X-Core-Version': release.version } });
+            return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Core-SHA256': sha256, 'X-Core-MAC': mac, 'X-Core-Version': target.version } });
         }
-        // 安装脚本用：pinned 优先，其次最新稳定版，附回退默认版本与锁定版的 SHA256
+        // 安装脚本用：新装机直接装面板「当前目标版本」，保持强一致；附回退版本
         if (component === 'core-latest') {
-            const pinnedRelease = await resolveCoreRelease(db);
-            const pinned = pinnedRelease !== DEFAULT_CORE_RELEASE ? pinnedRelease : null;
-            let latest = null;
-            try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
-            const release = { pinned: pinned ? pinned.version : null, latest, fallback: DEFAULT_CORE_RELEASE.version, files: pinned ? pinned.files : {} };
+            const target = await resolveCoreTarget(db);
+            const release = { pinned: target.version, latest: target.version, fallback: DEFAULT_CORE_RELEASE.version, files: target.files || {} };
             const body = JSON.stringify(release);
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
             const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -1157,10 +1205,15 @@ export async function onRequest(context) {
     if (action === "core_release") {
         if (!(await verifyAuth(request.headers.get("Authorization"), request, db, env, context))) return new Response("Unauthorized", { status: 401 });
         await ensureDbSchema(db);
-        if (method === 'GET') return Response.json(await resolveCoreRelease(db));
+        const coreStatus = async () => ({ ...(await resolveCoreTarget(db)), auto: await readCoreAuto(db) });
+        if (method === 'GET') return Response.json(await coreStatus());
+        // 解除指定：把目标版本重置为最新稳定版并推送（兼容旧 UI 的 DELETE 语义）
         if (method === 'DELETE') {
-            await db.prepare("DELETE FROM sys_config WHERE key = 'core_release'").run();
-            return Response.json({ success: true, release: DEFAULT_CORE_RELEASE });
+            let latest = DEFAULT_CORE_RELEASE.version;
+            try { latest = (await fetchSingboxVersions()).versions[0] || latest; } catch (e) {}
+            await writeCoreTarget(db, latest, 'manual');
+            context.waitUntil(pushCoreUpdateToAll(env, db));
+            return Response.json({ success: true, ...(await coreStatus()) });
         }
         if (method === 'POST') {
             let body;
@@ -1170,17 +1223,35 @@ export async function onRequest(context) {
             // files 可省略：省略时 Agent 从 GitHub release 直接下载，以
             // 「二进制自报版本 + 配置干跑」校验（3x-ui 同款信任模型）；
             // 提供 SHA256 则走硬校验路径
-            const release = { version, files: {}, updated_at: Date.now() };
             const files = body?.files;
+            const cleaned = {};
             if (files && typeof files === 'object') {
                 for (const [suffix, sha] of Object.entries(files)) {
                     if (!/^(linux-(amd64|arm64|386|armv7)-(glibc|musl))$/.test(suffix)) return Response.json({ error: `Invalid build suffix: ${suffix}` }, { status: 400 });
                     if (!/^[0-9a-fA-F]{64}$/.test(String(sha))) return Response.json({ error: `Invalid SHA256 for ${suffix}` }, { status: 400 });
-                    release.files[suffix] = String(sha).toLowerCase();
+                    cleaned[suffix] = String(sha).toLowerCase();
                 }
             }
-            await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_release', ?, ?)").bind(JSON.stringify(release), Date.now()).run();
-            return Response.json({ success: true, release });
+            await writeCoreTarget(db, version, 'manual', cleaned);
+            // 推送更新命令给全部节点：在线节点秒级唤醒升级，离线节点重连后对齐
+            context.waitUntil(pushCoreUpdateToAll(env, db));
+            return Response.json({ success: true, ...(await coreStatus()) });
+        }
+        return new Response('Method Not Allowed', { status: 405 });
+    }
+    // 自动更新开关：开启后 cron 每 5 分钟检测最新稳定版，有新版自动更新目标版本并推送
+    if (action === "core_auto") {
+        if (!(await verifyAuth(request.headers.get("Authorization"), request, db, env, context))) return new Response("Unauthorized", { status: 401 });
+        await ensureDbSchema(db);
+        if (method === 'GET') return Response.json({ auto: await readCoreAuto(db), ...(await resolveCoreTarget(db)) });
+        if (method === 'POST') {
+            let body;
+            try { body = await request.json(); } catch (e) { return Response.json({ error: 'Invalid JSON body' }, { status: 400 }); }
+            const auto = body?.auto === true || body?.auto === 'true';
+            await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_auto', ?, ?)").bind(auto ? 'true' : 'false', Date.now()).run();
+            // 开启时立即跑一轮检测，让开关即时生效
+            if (auto) context.waitUntil(autoCoreAdvance(env, db).catch(() => {}));
+            return Response.json({ success: true, auto, ...(await resolveCoreTarget(db)) });
         }
         return new Response('Method Not Allowed', { status: 405 });
     }
@@ -1876,5 +1947,7 @@ rules:
 }
 
 export async function onRequestScheduled(context) {
-    try { await checkOfflineServers(context.env); } catch (error) { console.error('[cron] offline check failed:', error); throw error; }
+    try { await checkOfflineServers(context.env); } catch (error) { console.error('[cron] offline check failed:', error); }
+    // 内核自动更新：开启时检测最新稳定版，有新版自动推进目标版本并推送全部节点
+    try { await autoCoreAdvance(context.env, context.env.DB); } catch (error) { console.error('[cron] core auto advance failed:', error); }
 }

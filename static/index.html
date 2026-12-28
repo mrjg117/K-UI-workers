@@ -872,7 +872,16 @@
 
                     <div class="bg-white/60 backdrop-blur-xl p-8 rounded-[2.5rem] border border-white shadow-xl shadow-slate-200/40">
                         <h3 class="text-xl font-black text-slate-800 mb-2 flex items-center gap-2">🧬 sing-box 内核版本管理</h3>
-                        <p class="text-xs text-slate-500 mb-5 font-medium">锁定后全部节点自动升级到该版本；未锁定时节点自动跟随最新稳定版。升级前自动做配置兼容检查 + 冒烟测试，失败自动回滚旧内核。</p>
+                        <p class="text-xs text-slate-500 mb-5 font-medium">节点内核与面板目标版本强一致。点「更新内核」立即推送全部节点（在线秒级执行，离线重连后自动对齐）；开启自动更新后面板每 5 分钟检测新版本并自动推送。升级前自动做配置兼容检查 + 冒烟测试，失败自动回滚。</p>
+                        <div class="flex flex-wrap items-center gap-3 mb-4">
+                            <span class="text-xs font-bold text-slate-500">当前目标版本：</span>
+                            <span class="text-lg font-black text-indigo-600">v{{ coreTarget.version || '...' }}</span>
+                            <span v-if="coreTarget.source" class="text-[10px] font-bold px-2 py-1 rounded-lg" :class="coreTarget.source === 'auto' ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'">{{ coreTarget.source === 'auto' ? '自动更新推进' : (coreTarget.source === 'init' ? '初始检测' : '手动设置') }}</span>
+                            <label class="flex items-center gap-2 rounded-2xl border px-4 py-2 text-sm font-bold cursor-pointer transition-colors" :class="coreAuto ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-slate-50 text-slate-500'">
+                                <input type="checkbox" v-model="coreAuto" @change="toggleCoreAuto" class="w-4 h-4">
+                                自动更新{{ coreAuto ? '已开启' : '已关闭' }}
+                            </label>
+                        </div>
                         <div class="flex flex-wrap items-end gap-3">
                             <div class="min-w-[220px]">
                                 <label class="block text-xs font-bold text-slate-500 mb-1">目标版本</label>
@@ -880,12 +889,10 @@
                                     <option v-for="v in coreVersionList" :key="v" :value="v">v{{ v }}</option>
                                 </select>
                             </div>
-                            <button @click="lockCoreVersion" :disabled="coreLoading || !coreSelected" class="bg-indigo-600 text-white px-6 py-3 rounded-2xl font-bold hover:bg-indigo-700 transition-all shadow-md disabled:opacity-50">锁定此版本</button>
-                            <button @click="unlockCoreVersion" :disabled="coreLoading" class="bg-emerald-50 text-emerald-700 border border-emerald-100 px-6 py-3 rounded-2xl font-bold hover:bg-emerald-100 transition-all shadow-sm disabled:opacity-50">解除锁定 (跟随最新)</button>
-                            <span class="text-xs font-bold pb-3" :class="corePinned ? 'text-amber-600' : 'text-emerald-600'">{{ coreStatusText }}</span>
+                            <button @click="updateCoreNow" :disabled="coreLoading || !coreSelected" class="bg-indigo-600 text-white px-6 py-3 rounded-2xl font-bold hover:bg-indigo-700 transition-all shadow-md disabled:opacity-50">🚀 更新内核（推送全部节点）</button>
                         </div>
                         <p v-if="coreError" class="mt-3 text-xs font-bold text-rose-600">{{ coreError }}</p>
-                        <p class="mt-4 text-[10px] font-medium text-slate-400">各节点当前内核版本在【服务器与节点】卡片查看。升级动作也可在 VPS 手动执行：<code>~/.kui/bin/kui-mgmt.sh update core</code>。版本列表来自 GitHub Releases（缓存 10 分钟）。</p>
+                        <p class="mt-4 text-[10px] font-medium text-slate-400">各节点实际版本见【服务器与节点】卡片的 <code>sb x.y.z</code> 徽章；版本不一致的节点会在被推送或巡检时自动对齐。也可在 VPS 手动执行：<code>~/.kui/bin/kui-mgmt.sh update core</code>。版本列表来自 GitHub Releases（缓存 10 分钟）。</p>
                     </div>
 
                     <div class="bg-white/60 backdrop-blur-xl p-8 rounded-[2.5rem] border border-white shadow-xl shadow-slate-200/40">
@@ -1101,11 +1108,10 @@
                 const pingNodes = reactive({ ct: [], cu: [], cm: [] });
 
                 const probeSys = reactive({ theme: 'theme1', is_public: 'true', site_title: 'Server Monitor Pro', custom_bg: '', custom_css: '', custom_head: '', custom_script: '', report_interval: '5', realtime_admin_interval: '5', realtime_public_interval: '10', realtime_idle_interval: '30', visits_total: '0', visits_today: '0', ping_node_ct: 'default', ping_node_cu: 'default', ping_node_cm: 'default', enable_popup: 'false', popup_content: '', tg_notify: 'false', tg_bot_token: '', tg_chat_id: '' });
-                const coreVersionList = ref([]); const coreSelected = ref(''); const corePinned = ref(null); const coreLoading = ref(false); const coreError = ref('');
-                const coreStatusText = computed(() => corePinned.value ? `当前已锁定 v${corePinned.value}` : '当前跟随最新稳定版');
-                const loadCoreInfo = async (force = false) => { if (!force && Date.now() - (loadCoreInfo._at || 0) < 60000) return; loadCoreInfo._at = Date.now(); coreError.value = ''; try { const rel = await (await fetchApi('/api/core_release')).json(); corePinned.value = (rel && rel.version && rel.updated_at) ? rel.version : null; } catch (e) {} try { const data = await (await fetchApi('/api/core_versions')).json(); coreVersionList.value = data.versions || []; if (!coreSelected.value) coreSelected.value = data.versions?.[0] || ''; } catch (e) { loadCoreInfo._at = 0; const msg = e.message || String(e); coreError.value = '版本列表拉取失败: ' + (msg === 'Failed to fetch' ? '网络层被拦截（Cloudflare Access/本地代理），请检查该请求的状态码' : msg); } };
-                const lockCoreVersion = async () => { if (!coreSelected.value) return; coreLoading.value = true; try { await fetchApi('/api/core_release', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: coreSelected.value }) }); corePinned.value = coreSelected.value; alert('✅ 已锁定内核 v' + coreSelected.value + '，各节点将在下一轮巡检自动升级'); } catch (e) { alert('锁定失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
-                const unlockCoreVersion = async () => { coreLoading.value = true; try { await fetchApi('/api/core_release', { method: 'DELETE' }); corePinned.value = null; alert('✅ 已解除锁定，各节点将自动跟随最新稳定版'); } catch (e) { alert('操作失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
+                const coreVersionList = ref([]); const coreSelected = ref(''); const coreTarget = ref({}); const coreAuto = ref(false); const coreLoading = ref(false); const coreError = ref('');
+                const loadCoreInfo = async (force = false) => { if (!force && Date.now() - (loadCoreInfo._at || 0) < 60000) return; loadCoreInfo._at = Date.now(); coreError.value = ''; try { const data = await (await fetchApi('/api/core_release')).json(); coreTarget.value = { version: data.version, source: data.source }; coreAuto.value = data.auto === true; if (!coreSelected.value) coreSelected.value = data.version || ''; } catch (e) {} try { const list = await (await fetchApi('/api/core_versions')).json(); coreVersionList.value = list.versions || []; if (!coreSelected.value) coreSelected.value = list.versions?.[0] || ''; } catch (e) { loadCoreInfo._at = 0; const msg = e.message || String(e); coreError.value = '版本列表拉取失败: ' + (msg === 'Failed to fetch' ? '网络层被拦截（Cloudflare Access/本地代理），请检查该请求的状态码' : msg); } };
+                const updateCoreNow = async () => { if (!coreSelected.value) return; coreLoading.value = true; try { const res = await (await fetchApi('/api/core_release', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: coreSelected.value }) })).json(); coreTarget.value = { version: res.version, source: 'manual' }; alert('✅ 已把目标版本设为 v' + coreSelected.value + '，更新命令已推送到全部节点：在线节点秒级开始升级，离线节点重连后自动对齐'); } catch (e) { alert('更新内核失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
+                const toggleCoreAuto = async () => { coreLoading.value = true; try { const res = await (await fetchApi('/api/core_auto', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ auto: coreAuto.value }) })).json(); coreAuto.value = res.auto === true; if (res.version) coreTarget.value = { version: res.version, source: res.source }; alert(coreAuto.value ? '✅ 自动更新已开启：面板每 5 分钟检测新版本，有新版自动推送全部节点' : '自动更新已关闭：仅手动「更新内核」时推送'); } catch (e) { coreAuto.value = !coreAuto.value; alert('切换失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
                 const FALLBACK_DATA_INTERVAL = 15000;
                 const FALLBACK_PROBE_INTERVAL = 30000;
                 const FALLBACK_UI_PING_INTERVAL = 60000;
@@ -1847,7 +1853,7 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
                     globalOnline, globalTraffic, globalSpeedIn, globalSpeedOut, deployOsMap, saveOsMap, siteTitle, siteTitleInput, saveSiteTitle, userNewPassword, updateUserPassword, resetMySubLink, generateUUIDForNewUser, batchStartPort, batchUser, deployAllProtocols,
                     probeSys, publicProbeServers, filteredProbeServers, probeView, probeDetailId, probeDetail, setProbeView, openProbeDetail, probeGlobalOnline, probeGlobalOffline, probeGlobalSpeedIn, probeGlobalSpeedOut, probeGlobalNetRx, probeGlobalNetTx, filteredProbeGroups, probeCountryStats, currentFilter,
                     saveProbeSettings, saveSubscriptionProtection, adminProbeServers, probeEditModalOpen, editingProbeNode, openProbeEditModal, saveProbeEdit, deleteProbeNode, currentDomain,
-                    coreVersionList, coreSelected, corePinned, coreLoading, coreError, coreStatusText, loadCoreInfo, lockCoreVersion, unlockCoreVersion,
+                    coreVersionList, coreSelected, coreTarget, coreAuto, coreLoading, coreError, loadCoreInfo, updateCoreNow, toggleCoreAuto,
                     thirdPartySubscriptions, newThirdParty, loadingThirdParty, loadThirdPartySubscriptions, addThirdPartySubscription, toggleThirdPartySubscription, deleteThirdPartySubscription,
                     qrModalOpen, qrCodeImage, showQrCode, 
                     showWelcomePopup, closePopup,

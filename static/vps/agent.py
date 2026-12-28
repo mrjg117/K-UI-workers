@@ -567,8 +567,9 @@ def update_core(force=False):
     expected_sha = str((release.get("files") or {}).get(suffix) or "").lower()
     strict_hash = bool(re.fullmatch(r"[0-9a-f]{64}", expected_sha))
     current = get_installed_core_version() or get_running_core_version()
-    # 防降级：清单版本低于已装版本时跳过（latest 通道缓存回退等场景）
-    if current and _core_version_cmp(version, current) < 0 and not force:
+    # 防降级：清单版本低于已装版本时跳过（latest 通道缓存回退等场景）；
+    # 手动设置（source=manual）为用户显式决定，允许降级
+    if current and _core_version_cmp(version, current) < 0 and not force and str(release.get("source") or "") != "manual":
         return ("up-to-date", f"manifest {version} older than installed {current}; skipped")
     if current == version and not force and os.path.exists(CORE_BINARY):
         if not os.path.exists(CORE_VERSION_FILE):
