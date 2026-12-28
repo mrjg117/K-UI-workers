@@ -38,9 +38,12 @@ CONF_FILE = os.environ.get("KUI_CONF_FILE") or "/opt/kui/config.json"
 _KUI_DIR = os.path.dirname(os.path.abspath(CONF_FILE))
 SINGBOX_CONF_PATH = os.environ.get("KUI_SINGBOX_CONF") or "/etc/sing-box/config.json"
 CORE_BINARY = os.environ.get("KUI_CORE_BINARY") or "/usr/bin/sing-box"
+# Docker 容器模式：无 systemd，sing-box 由 agent 直接作为子进程托管
+DOCKER_MODE = os.environ.get("KUI_DOCKER_MODE") == "1"
 # 用户级安装模式：由 systemd --user 单元注入 KUI_USER_MODE=1，
 # 服务管理走 systemctl --user，全部文件落在 $HOME 内
-USER_MODE = os.environ.get("KUI_USER_MODE") == "1"
+USER_MODE = DOCKER_MODE or os.environ.get("KUI_USER_MODE") == "1"
+_docker_singbox_proc = None
 CORE_VERSION_FILE = os.path.join(_KUI_DIR, ".core-version")
 WARP_CONF_PATH = os.path.join(_KUI_DIR, "warp.json")
 WARP_STATE_PATH = os.path.join(_KUI_DIR, "egress-state.json")
@@ -255,7 +258,43 @@ def _save_warp_state(mode, revision, pending_result=None):
     os.chmod(temp_path, 0o600)
     os.replace(temp_path, WARP_STATE_PATH)
 
+def _docker_stop_singbox():
+    global _docker_singbox_proc
+    proc = _docker_singbox_proc
+    _docker_singbox_proc = None
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+
+def _docker_start_singbox():
+    global _docker_singbox_proc
+    if _docker_singbox_proc is not None and _docker_singbox_proc.poll() is None:
+        return
+    _docker_singbox_proc = subprocess.Popen(
+        [CORE_BINARY, "run", "-c", SINGBOX_CONF_PATH],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+    )
+
+class _SvcResult:
+    def __init__(self, returncode=0):
+        self.returncode = returncode
+
 def _svc_restart_singbox(timeout=30):
+    if DOCKER_MODE:
+        _docker_stop_singbox()
+        try:
+            _docker_start_singbox()
+            return _SvcResult(0 if _docker_singbox_proc.poll() is None else 1)
+        except Exception:
+            return _SvcResult(1)
     if USER_MODE:
         return subprocess.run(["systemctl", "--user", "restart", "sing-box"], capture_output=True, text=True, timeout=timeout)
     if os.path.exists("/etc/alpine-release"):
@@ -263,6 +302,12 @@ def _svc_restart_singbox(timeout=30):
     return subprocess.run(["systemctl", "restart", "sing-box"], capture_output=True, text=True, timeout=timeout)
 
 def _svc_start_singbox(timeout=30):
+    if DOCKER_MODE:
+        try:
+            _docker_start_singbox()
+            return _SvcResult(0 if _docker_singbox_proc.poll() is None else 1)
+        except Exception:
+            return _SvcResult(1)
     if USER_MODE:
         return subprocess.run(["systemctl", "--user", "start", "sing-box"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
     if os.path.exists("/etc/alpine-release"):
@@ -270,6 +315,8 @@ def _svc_start_singbox(timeout=30):
     return subprocess.run(["systemctl", "start", "sing-box"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
 
 def _svc_singbox_active(timeout=15):
+    if DOCKER_MODE:
+        return _docker_singbox_proc is not None and _docker_singbox_proc.poll() is None
     if USER_MODE:
         return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "sing-box"], timeout=timeout).returncode == 0
     if os.path.exists("/etc/alpine-release"):
