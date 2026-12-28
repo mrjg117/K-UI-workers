@@ -1103,7 +1103,7 @@
                 const probeSys = reactive({ theme: 'theme1', is_public: 'true', site_title: 'Server Monitor Pro', custom_bg: '', custom_css: '', custom_head: '', custom_script: '', report_interval: '5', realtime_admin_interval: '5', realtime_public_interval: '10', realtime_idle_interval: '30', visits_total: '0', visits_today: '0', ping_node_ct: 'default', ping_node_cu: 'default', ping_node_cm: 'default', enable_popup: 'false', popup_content: '', tg_notify: 'false', tg_bot_token: '', tg_chat_id: '' });
                 const coreVersionList = ref([]); const coreSelected = ref(''); const corePinned = ref(null); const coreLoading = ref(false); const coreError = ref('');
                 const coreStatusText = computed(() => corePinned.value ? `当前已锁定 v${corePinned.value}` : '当前跟随最新稳定版');
-                const loadCoreInfo = async () => { coreError.value = ''; try { const rel = await (await fetchApi('/api/core_release')).json(); corePinned.value = (rel && rel.version && rel.updated_at) ? rel.version : null; } catch (e) {} try { const data = await (await fetchApi('/api/core_versions')).json(); coreVersionList.value = data.versions || []; if (!coreSelected.value) coreSelected.value = data.versions?.[0] || ''; } catch (e) { coreError.value = '版本列表拉取失败: ' + (e.message || e); } };
+                const loadCoreInfo = async (force = false) => { if (!force && Date.now() - (loadCoreInfo._at || 0) < 60000) return; loadCoreInfo._at = Date.now(); coreError.value = ''; try { const rel = await (await fetchApi('/api/core_release')).json(); corePinned.value = (rel && rel.version && rel.updated_at) ? rel.version : null; } catch (e) {} try { const data = await (await fetchApi('/api/core_versions')).json(); coreVersionList.value = data.versions || []; if (!coreSelected.value) coreSelected.value = data.versions?.[0] || ''; } catch (e) { loadCoreInfo._at = 0; const msg = e.message || String(e); coreError.value = '版本列表拉取失败: ' + (msg === 'Failed to fetch' ? '网络层被拦截（Cloudflare Access/本地代理），请检查该请求的状态码' : msg); } };
                 const lockCoreVersion = async () => { if (!coreSelected.value) return; coreLoading.value = true; try { await fetchApi('/api/core_release', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version: coreSelected.value }) }); corePinned.value = coreSelected.value; alert('✅ 已锁定内核 v' + coreSelected.value + '，各节点将在下一轮巡检自动升级'); } catch (e) { alert('锁定失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
                 const unlockCoreVersion = async () => { coreLoading.value = true; try { await fetchApi('/api/core_release', { method: 'DELETE' }); corePinned.value = null; alert('✅ 已解除锁定，各节点将自动跟随最新稳定版'); } catch (e) { alert('操作失败: ' + (e.message || e)); } finally { coreLoading.value = false; } };
                 const FALLBACK_DATA_INTERVAL = 15000;
@@ -1482,7 +1482,7 @@ body.theme11 #app, body.theme13 #app, body.theme14 #app, body.theme15 #app, body
                     
                     if (activeTab.value === 'thirdparty') loadThirdPartySubscriptions();
                     
-                    if (activeTab.value === 'settings' && role.value === 'admin') loadAdminProbeServers();
+                    if (activeTab.value === 'settings' && role.value === 'admin') { loadAdminProbeServers(); loadCoreInfo(); }
                     } catch(e) {} finally { isFetchingKUI = false; }
                 };
 
